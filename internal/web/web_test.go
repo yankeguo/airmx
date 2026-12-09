@@ -1,10 +1,14 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yankeguo/airmx/internal/maildir"
 )
 
 func TestAvatarInitial(t *testing.T) {
@@ -82,5 +86,151 @@ func TestRequireAuthAPIReturns401(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("page: got %d, want 303", w.Code)
+	}
+}
+
+func newAuthedTestServer(t *testing.T) (*Server, *maildir.Store, *http.Cookie) {
+	t.Helper()
+	store := maildir.New(t.TempDir())
+	s := New(store, "admin", "$2a$10$pTTiHW/foxx70h2zysQ27ekEje3MuE39DlVa1cEZmhRX3KH.HE6My", nil, "v1")
+	val, err := s.seal(fmt.Sprintf("admin|%d", time.Now().Add(time.Hour).Unix()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, store, &http.Cookie{Name: sessionCookieName, Value: val}
+}
+
+func TestDeleteAdvancesToNextMessage(t *testing.T) {
+	s, store, cookie := newAuthedTestServer(t)
+	mkMsg := func(subj, date string) []byte {
+		return []byte("From: Alice <a@example.com>\r\nTo: me@example.com\r\nSubject: " + subj + "\r\nDate: " + date + "\r\n\r\nhello\r\n")
+	}
+
+	oldest, err := store.Deliver("me@example.com", mkMsg("oldest", "Tue, 01 Jul 2025 10:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle, err := store.Deliver("me@example.com", mkMsg("middle", "Tue, 01 Jul 2025 11:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newest, err := store.Deliver("me@example.com", mkMsg("newest", "Tue, 01 Jul 2025 12:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postDelete := func(id string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/mail/"+id+"/delete", nil)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, r)
+		return w
+	}
+
+	// Deleting the newest message redirects to the next (middle) message.
+	w := postDelete(newest)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/mail/"+middle {
+		t.Fatalf("delete newest: status=%d location=%q, want 303 /mail/%s", w.Code, w.Header().Get("Location"), middle)
+	}
+
+	// Deleting the middle message redirects to the oldest message.
+	w = postDelete(middle)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/mail/"+oldest {
+		t.Fatalf("delete middle: status=%d location=%q, want 303 /mail/%s", w.Code, w.Header().Get("Location"), oldest)
+	}
+
+	// Deleting the last remaining message returns to the list page.
+	w = postDelete(oldest)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+		t.Fatalf("delete oldest: status=%d location=%q, want 303 /", w.Code, w.Header().Get("Location"))
+	}
+
+	// Deleting a missing message returns 404.
+	w = postDelete(oldest)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("delete missing: status=%d, want 404", w.Code)
+	}
+}
+
+func TestSecurityHeadersAndCSRF(t *testing.T) {
+	s, store, cookie := newAuthedTestServer(t)
+	id, err := store.Deliver("me@example.com", []byte("From: a@b.c\r\nSubject: Hi\r\n\r\nbody\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// List page carries baseline security headers, unique title, and native <dialog>.
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	s.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /: status=%d", w.Code)
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("missing strict script-src in CSP: %q", csp)
+	}
+	if w.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		t.Fatalf("missing CORP header: %q", w.Header().Get("Cross-Origin-Resource-Policy"))
+	}
+	if !strings.Contains(w.Body.String(), "<dialog id=\"amx-modal\"") {
+		t.Fatal("expected native <dialog> modal in rendered HTML")
+	}
+
+	// Cross-site POST must be rejected by CSRF protection.
+	r = httptest.NewRequest("POST", "/mail/"+id+"/delete", nil)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	s.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST delete: status=%d, want 403", w.Code)
+	}
+
+	// Logout requires POST and sets Clear-Site-Data.
+	r = httptest.NewRequest("POST", "/logout", nil)
+	r.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	s.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != `"cache"` {
+		t.Fatalf("POST /logout: status=%d Clear-Site-Data=%q", w.Code, w.Header().Get("Clear-Site-Data"))
+	}
+}
+
+func TestHandleAttachStreamsAndSandboxes(t *testing.T) {
+	s, store, cookie := newAuthedTestServer(t)
+	raw := "From: a@example.com\r\n" +
+		"Subject: With attachment\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=BOUND\r\n\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/plain\r\n\r\n" +
+		"hello\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/html\r\n" +
+		"Content-Disposition: attachment; filename=\"../../evil.html\"\r\n\r\n" +
+		"<b>hi</b>\r\n" +
+		"--BOUND--\r\n"
+	id, err := store.Deliver("me@example.com", []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := httptest.NewRequest("GET", "/mail/"+id+"/attach/0", nil)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	s.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET attach: status=%d", w.Code)
+	}
+	if !strings.Contains(w.Header().Get("Content-Disposition"), "evil.html") ||
+		strings.Contains(w.Header().Get("Content-Disposition"), "..") {
+		t.Fatalf("unsanitized Content-Disposition: %q", w.Header().Get("Content-Disposition"))
+	}
+	if w.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("attachment CSP = %q", w.Header().Get("Content-Security-Policy"))
+	}
+	if w.Body.String() != "<b>hi</b>" {
+		t.Fatalf("attachment body = %q", w.Body.String())
 	}
 }

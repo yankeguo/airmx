@@ -1,6 +1,14 @@
 // airmx push service worker: shows a notification for each push and
 // focuses / opens the UI when it is clicked.
 
+self.addEventListener("install", function () {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+
 self.addEventListener("push", function (e) {
   var data = {};
   try {

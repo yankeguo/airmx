@@ -1,41 +1,38 @@
-{{define "head"}}
-<!doctype html>
-<html lang="{{.T.Lang}}">
-<head>
+{{define "head-assets"}}
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8f9fa">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#212529">
-<title>AirMX</title>
 <link rel="icon" type="image/svg+xml" href="{{asset "/static/favicon.svg"}}">
-<script>
-// Apply the system color scheme before first paint to avoid a flash;
-// Bootstrap 5.3 components react to html[data-bs-theme].
-(function () {
-  var mq = window.matchMedia("(prefers-color-scheme: dark)");
-  var apply = function () { document.documentElement.dataset.bsTheme = mq.matches ? "dark" : "light"; };
-  apply();
-  mq.addEventListener("change", apply);
-})();
-</script>
+<script src="{{asset "/static/theme.js"}}"></script>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" rel="stylesheet"
       integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
 <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.13.1/font/bootstrap-icons.min.css" rel="stylesheet"
       integrity="sha384-CK2SzKma4jA5H/MXDUU7i1TqZlCFaD4T01vtyDFvPlD97JQyS+IsSh1nI2EFbpyk" crossorigin="anonymous">
 <link rel="stylesheet" href="{{asset "/static/style.css"}}">
+{{end}}
+
+{{define "head"}}
+<!doctype html>
+<html lang="{{.T.Lang}}">
+<head>
+<title>{{if .PageTitle}}{{.PageTitle}}{{else}}AirMX{{end}}</title>
+{{template "head-assets" .}}
 </head>
 <body>
-<nav class="navbar navbar-expand navbar-blur sticky-top">
+<nav class="navbar navbar-expand navbar-blur sticky-top" aria-label="{{.T.NavPrimary}}">
   <div class="container container-narrow">
     <a class="navbar-brand d-flex align-items-center gap-2 fw-bold" href="/">
-      <span class="brand-badge"><i class="bi bi-envelope-at"></i></span>AirMX
+      <span class="brand-badge" aria-hidden="true"><i class="bi bi-envelope-at"></i></span>AirMX
     </a>
-    <ul class="navbar-nav ms-auto">
+    <ul class="navbar-nav ms-auto align-items-center">
       <li class="nav-item">
-        <a class="nav-link" href="/lang?set={{if eq .T.Lang "zh"}}en{{else}}zh{{end}}"><i class="bi bi-translate me-1"></i>{{.T.LangSwitch}}</a>
+        <a class="nav-link" href="/lang?set={{if eq .T.Lang "zh"}}en{{else}}zh{{end}}"><i class="bi bi-translate me-1" aria-hidden="true"></i>{{.T.LangSwitch}}</a>
       </li>
       <li class="nav-item">
-        <a class="nav-link" href="/logout" aria-label="{{.T.Logout}}"><i class="bi bi-box-arrow-right"></i><span class="d-none d-sm-inline ms-1">{{.T.Logout}}</span></a>
+        <form method="post" action="/logout" class="m-0">
+          <button type="submit" class="nav-link border-0 bg-transparent" aria-label="{{.T.Logout}}"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span class="d-none d-sm-inline ms-1">{{.T.Logout}}</span></button>
+        </form>
       </li>
     </ul>
   </div>
@@ -45,19 +42,17 @@
 
 {{define "foot"}}
 </main>
-<div id="amx-modal" class="amx-modal" hidden data-ok="{{.T.ModalOK}}" data-cancel="{{.T.ModalCancel}}">
-  <div class="amx-modal-backdrop" data-amx-dismiss></div>
-  <div class="amx-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="amx-modal-title" aria-describedby="amx-modal-body">
-    <div class="amx-modal-mark" id="amx-modal-mark" aria-hidden="true"></div>
-    <h2 class="amx-modal-title" id="amx-modal-title"></h2>
-    <p class="amx-modal-body" id="amx-modal-body"></p>
-    <div class="amx-modal-actions">
-      <button type="button" class="btn btn-light" id="amx-modal-cancel"></button>
-      <button type="button" class="btn btn-primary" id="amx-modal-ok"></button>
-    </div>
-  </div>
-</div>
-<script src="{{asset "/static/modal.js"}}"></script>
+<dialog id="amx-modal" class="amx-modal-dialog" closedby="any" aria-labelledby="amx-modal-title" aria-describedby="amx-modal-body" data-ok="{{.T.ModalOK}}" data-cancel="{{.T.ModalCancel}}">
+  <div class="amx-modal-mark" id="amx-modal-mark" aria-hidden="true"><i id="amx-modal-icon" class="bi"></i></div>
+  <h1 class="amx-modal-title" id="amx-modal-title"></h1>
+  <p class="amx-modal-body" id="amx-modal-body"></p>
+  <form method="dialog" class="amx-modal-actions">
+    <button type="submit" value="cancel" class="btn btn-light" id="amx-modal-cancel"></button>
+    <button type="submit" value="ok" class="btn btn-primary" id="amx-modal-ok"></button>
+  </form>
+</dialog>
+<script src="{{asset "/static/modal.js"}}" defer></script>
+<script src="{{asset "/static/app.js"}}" defer></script>
 </body>
 </html>
 {{end}}

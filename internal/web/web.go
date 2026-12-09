@@ -3,18 +3,25 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"crypto/cipher"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"html/template"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net/http"
 	"net/mail"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -25,7 +32,6 @@ import (
 	_ "github.com/emersion/go-message/charset"
 	"github.com/yankeguo/airmx/internal/maildir"
 	"github.com/yankeguo/airmx/internal/push"
-	htmlcharset "golang.org/x/net/html/charset"
 )
 
 //go:embed templates
@@ -42,6 +48,12 @@ type Server struct {
 	swJS         []byte
 	tpl          *template.Template
 	mux          http.Handler
+
+	gcmOnce sync.Once
+	gcm     cipher.AEAD
+
+	srvMu   sync.Mutex
+	httpSrv *http.Server
 }
 
 func New(store *maildir.Store, username, passwordBcrypt string, pushSvc *push.Service, assetVersion string) *Server {
@@ -61,6 +73,7 @@ func New(store *maildir.Store, username, passwordBcrypt string, pushSvc *push.Se
 			"add":      func(a, b int) int { return a + b },
 			"sub":      func(a, b int) int { return a - b },
 			"asset":    func(p string) string { return assetURL(assetVersion, p) },
+			"urlesc":   url.PathEscape,
 			"initial":  avatarInitial,
 			"hue":      avatarHue,
 			"fileicon": fileIcon,
@@ -74,7 +87,7 @@ func New(store *maildir.Store, username, passwordBcrypt string, pushSvc *push.Se
 	mux.HandleFunc("GET /sw.js", s.handleServiceWorker)
 	mux.HandleFunc("GET /login", s.handleLogin)
 	mux.HandleFunc("POST /login", s.handleLogin)
-	mux.HandleFunc("GET /logout", s.handleLogout)
+	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /lang", s.handleLang)
 	// Protected routes.
 	mux.Handle("GET /{$}", s.requireAuth(http.HandlerFunc(s.handleList)))
@@ -84,27 +97,69 @@ func New(store *maildir.Store, username, passwordBcrypt string, pushSvc *push.Se
 	mux.Handle("POST /mail/{id}/delete", s.requireAuth(http.HandlerFunc(s.handleDelete)))
 	mux.Handle("POST /api/push/subscribe", s.requireAuth(http.HandlerFunc(s.handlePushSubscribe)))
 	mux.Handle("POST /api/push/unsubscribe", s.requireAuth(http.HandlerFunc(s.handlePushUnsubscribe)))
-	s.mux = withSecurityHeaders(mux)
+
+	csrf := http.NewCrossOriginProtection()
+	s.mux = withSecurityHeaders(csrf.Handler(mux))
 	return s
 }
 
-// ListenAndServe serves the UI. All pages except /login require a valid
-// session cookie; see auth.go.
+// ListenAndServe serves the UI with explicit HTTP timeouts. All pages except
+// /login require a valid session cookie; see auth.go.
 func (s *Server) ListenAndServe(addr string) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	s.srvMu.Lock()
+	s.httpSrv = srv
+	s.srvMu.Unlock()
 	log.Printf("web: listening on %s", addr)
-	return http.ListenAndServe(addr, s.mux)
+	return srv.ListenAndServe()
 }
 
+// Shutdown gracefully drains active HTTP connections until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.srvMu.Lock()
+	srv := s.httpSrv
+	s.srvMu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
+}
+
+// uiCSP is the baseline Content-Security-Policy for AirMX's own pages.
+// All scripts are external first-party files ('self'), eliminating inline
+// script execution; inline style attributes are permitted for per-sender
+// avatar hues (--hue) while stylesheets/fonts load from self and jsDelivr.
+const uiCSP = "default-src 'self'; " +
+	"script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; " +
+	"font-src 'self' https://cdn.jsdelivr.net; " +
+	"img-src 'self' data:; " +
+	"object-src 'none'; " +
+	"base-uri 'none'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'self'"
+
 // withSecurityHeaders sets baseline hardening headers on every response.
-// The HTML-body endpoint overrides Content-Security-Policy itself, and
-// SAMEORIGIN framing must stay allowed for it (the view page embeds it in
-// an iframe).
+// The HTML-body and attachment endpoints override Content-Security-Policy
+// themselves, and SAMEORIGIN framing must stay allowed for the HTML-body
+// endpoint (the view page embeds it in a sandboxed iframe).
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+		h.Set("Content-Security-Policy", uiCSP)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -126,11 +181,12 @@ func assetURL(version, path string) string {
 }
 
 type listData struct {
-	T        catalog
-	Messages []maildir.Message
-	Page     int
-	Pages    int
-	Total    int
+	T         catalog
+	PageTitle string
+	Messages  []maildir.Message
+	Page      int
+	Pages     int
+	Total     int
 	// PushKey is the VAPID public key, empty when Web Push is disabled.
 	PushKey string
 }
@@ -163,13 +219,15 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if s.push != nil {
 		pushKey = s.push.PublicKey()
 	}
+	cat := catalogFor(r)
 	s.render(w, "list.html", listData{
-		T:        catalogFor(r),
-		Messages: msgs[start:end],
-		Page:     page,
-		Pages:    pages,
-		Total:    total,
-		PushKey:  pushKey,
+		T:         cat,
+		PageTitle: cat.Inbox + " - AirMX",
+		Messages:  msgs[start:end],
+		Page:      page,
+		Pages:     pages,
+		Total:     total,
+		PushKey:   pushKey,
 	})
 }
 
@@ -181,16 +239,17 @@ type attachment struct {
 }
 
 type viewData struct {
-	T        catalog
-	ID       string
-	Subject  string
-	From     string
-	To       string
-	Date     string
-	Spam     bool
-	TextBody string
-	HasHTML  bool
-	Attach   []attachment
+	T         catalog
+	PageTitle string
+	ID        string
+	Subject   string
+	From      string
+	To        string
+	Date      string
+	Spam      bool
+	TextBody  string
+	HasHTML   bool
+	Attach    []attachment
 }
 
 // formatListDate renders a compact timestamp for the message list: time only
@@ -218,7 +277,7 @@ func formatListDate(t time.Time) string {
 func walkMessage(raw []byte) (text, htmlBody string, attach []attachment) {
 	// Read may return an error for unknown charsets/encodings while still
 	// returning a usable entity; walk whatever we got.
-	e, _ := message.Read(strings.NewReader(string(raw)))
+	e, _ := message.Read(bytes.NewReader(raw))
 	if e == nil {
 		return "", "", nil
 	}
@@ -269,7 +328,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	raw, err := s.store.Open(id)
 	if err != nil {
-		http.NotFound(w, r)
+		s.storeError(w, r, "open", id, err)
 		return
 	}
 	h := headerOf(raw)
@@ -279,18 +338,34 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	if text == "" && htmlBody != "" {
 		text = htmlToText(htmlBody)
 	}
+	cat := catalogFor(r)
+	subject := maildir.DecodeHeader(h.Get("Subject"))
+	titleSubject := subject
+	if titleSubject == "" {
+		titleSubject = cat.NoSubject
+	}
 	s.render(w, "view.html", viewData{
-		T:        catalogFor(r),
-		ID:       id,
-		Subject:  decodeHeader(h.Get("Subject")),
-		From:     decodeHeader(h.Get("From")),
-		To:       decodeHeader(h.Get("To")),
-		Date:     formatFullDate(h.Get("Date")),
-		Spam:     strings.Contains(h.Get("X-Spam-Status"), "action=spam"),
-		TextBody: text,
-		HasHTML:  htmlBody != "",
-		Attach:   attach,
+		T:         cat,
+		PageTitle: titleSubject + " - AirMX",
+		ID:        id,
+		Subject:   subject,
+		From:      maildir.FormatAddress(h.Get("From")),
+		To:        maildir.FormatAddressList(h.Get("To")),
+		Date:      formatFullDate(h.Get("Date")),
+		Spam:      strings.Contains(h.Get("X-Spam-Status"), "action=spam"),
+		TextBody:  text,
+		HasHTML:   htmlBody != "",
+		Attach:    attach,
 	})
+}
+
+func (s *Server) storeError(w http.ResponseWriter, r *http.Request, op, id string, err error) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, maildir.ErrInvalidID) {
+		http.NotFound(w, r)
+		return
+	}
+	log.Printf("web: %s %s: %v", op, id, err)
+	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
 // formatFullDate renders a message Date header as "2006-01-02 15:04" in
@@ -367,19 +442,8 @@ func avatarHue(from string) int {
 	return int(h.Sum32() % 360)
 }
 
-// headerDecoder decodes RFC 2047 encoded-words in headers, including
-// non-UTF-8 charsets such as GB2312/Big5 (stdlib alone handles only UTF-8).
-var headerDecoder = &mime.WordDecoder{CharsetReader: htmlcharset.NewReaderLabel}
-
-func decodeHeader(s string) string {
-	if d, err := headerDecoder.DecodeHeader(s); err == nil {
-		return d
-	}
-	return s
-}
-
 func headerOf(raw []byte) mail.Header {
-	msg, err := mail.ReadMessage(strings.NewReader(string(raw)))
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return mail.Header{}
 	}
@@ -389,9 +453,10 @@ func headerOf(raw []byte) mail.Header {
 // handleHTML serves the decoded HTML body in isolation; the parent page
 // embeds it in a sandboxed iframe.
 func (s *Server) handleHTML(w http.ResponseWriter, r *http.Request) {
-	raw, err := s.store.Open(r.PathValue("id"))
+	id := r.PathValue("id")
+	raw, err := s.store.Open(id)
 	if err != nil {
-		http.NotFound(w, r)
+		s.storeError(w, r, "open", id, err)
 		return
 	}
 	_, htmlBody, _ := walkMessage(raw)
@@ -405,7 +470,7 @@ func (s *Server) handleHTML(w http.ResponseWriter, r *http.Request) {
 	// links open in a new tab instead of navigating the sandboxed frame
 	// (only the first <base> in a document takes effect, so ours wins).
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; form-action 'none'")
+		"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; form-action 'none'; object-src 'none'; frame-ancestors 'self'")
 	io.WriteString(w, withBaseTargetBlank(htmlBody))
 }
 
@@ -413,29 +478,55 @@ func (s *Server) handleHTML(w http.ResponseWriter, r *http.Request) {
 // <head ...> tag, or prepends it when no head tag exists.
 func withBaseTargetBlank(html string) string {
 	const base = `<base target="_blank">`
-	lower := strings.ToLower(html)
-	if i := strings.Index(lower, "<head"); i >= 0 {
-		if j := strings.Index(lower[i:], ">"); j >= 0 {
-			k := i + j + 1
-			return html[:k] + base + html[k:]
-		}
+	if k := findHeadTagEnd(html); k >= 0 {
+		return html[:k] + base + html[k:]
 	}
 	return base + html
 }
 
-func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
-	raw, err := s.store.Open(r.PathValue("id"))
-	if err != nil {
-		http.NotFound(w, r)
-		return
+// findHeadTagEnd returns the byte offset immediately after the closing '>' of
+// the first <head ...> start tag, or -1 if none exists. It matches ASCII
+// case-insensitively directly against s so UTF-8 byte offsets are never shifted
+// by Unicode case folding, and avoids false matches on tags like <header>.
+func findHeadTagEnd(s string) int {
+	for i := 0; i+5 < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		if (s[i+1] == 'h' || s[i+1] == 'H') &&
+			(s[i+2] == 'e' || s[i+2] == 'E') &&
+			(s[i+3] == 'a' || s[i+3] == 'A') &&
+			(s[i+4] == 'd' || s[i+4] == 'D') {
+			next := s[i+5]
+			if next == '>' {
+				return i + 6
+			}
+			if next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '/' {
+				if j := strings.IndexByte(s[i+5:], '>'); j >= 0 {
+					return i + 5 + j + 1
+				}
+			}
+		}
 	}
+	return -1
+}
+
+func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	want, err := strconv.Atoi(r.PathValue("n"))
 	if err != nil || want < 0 {
 		http.NotFound(w, r)
 		return
 	}
-	e, err := message.Read(strings.NewReader(string(raw)))
+	rc, err := s.store.Reader(id)
 	if err != nil {
+		s.storeError(w, r, "reader", id, err)
+		return
+	}
+	defer rc.Close()
+
+	e, _ := message.Read(rc)
+	if e == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -456,13 +547,15 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		}
 		if n == want {
 			found = true
-			if filename == "" {
-				filename = fmt.Sprintf("part-%d", n)
+			filename = sanitizeFilename(filename, n)
+			if mt == "" {
+				mt = "application/octet-stream"
 			}
 			// Headers must be set inside the walk; body read after.
 			// FormatMediaType emits an RFC 2231 encoded filename when the
 			// name is not ASCII, unlike %q quoting.
 			w.Header().Set("Content-Type", mt)
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 			w.Header().Set("Content-Disposition",
 				mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 			io.Copy(w, part.Body)
@@ -475,9 +568,26 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func sanitizeFilename(name string, index int) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = filepath.Base(name)
+	if name == "" || name == "." || name == "/" || name == ".." {
+		return fmt.Sprintf("part-%d", index)
+	}
+	return name
+}
+
+// handleDelete removes a message and advances directly to the next message in
+// list order (or returns to the inbox list when there is no next message).
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.Delete(r.PathValue("id")); err != nil {
-		http.NotFound(w, r)
+	id := r.PathValue("id")
+	nextID, err := s.store.DeleteAndNext(id)
+	if err != nil {
+		s.storeError(w, r, "delete", id, err)
+		return
+	}
+	if nextID != "" {
+		http.Redirect(w, r, "/mail/"+url.PathEscape(nextID), http.StatusSeeOther)
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -531,8 +641,12 @@ func (s *Server) handlePushUnsubscribe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.tpl.ExecuteTemplate(w, name, data); err != nil {
+	var buf bytes.Buffer
+	if err := s.tpl.ExecuteTemplate(&buf, name, data); err != nil {
 		log.Printf("web: render %s: %v", name, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
 }

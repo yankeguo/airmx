@@ -59,7 +59,8 @@ type Results struct {
 	SPFDomain   string // domain the SPF check ran against
 	DKIM        Status
 	DKIMDetail  string
-	DKIMDomain  string // domain of the passing signature
+	DKIMDomain  string   // primary passing signature domain (prefers DMARC-aligned)
+	DKIMDomains []string // all passing signature domains
 	DMARC       Status
 	DMARCDetail string
 	DMARCPolicy string // policy published by the From domain, if any
@@ -73,9 +74,16 @@ type Results struct {
 func Check(clientIP net.IP, mailFrom string, raw []byte) Results {
 	var r Results
 	r.SPF, r.SPFDetail, r.SPFDomain = checkSPF(clientIP, mailFrom)
-	r.DKIM, r.DKIMDetail, r.DKIMDomain = checkDKIM(raw)
+	r.DKIM, r.DKIMDetail, r.DKIMDomains = checkDKIM(raw)
+	if len(r.DKIMDomains) > 0 {
+		r.DKIMDomain = r.DKIMDomains[0]
+	}
 	r.FromDomain = fromDomain(raw)
-	r.DMARC, r.DMARCDetail, r.DMARCPolicy = checkDMARC(r.FromDomain, r)
+	var alignedDKIM string
+	r.DMARC, r.DMARCDetail, r.DMARCPolicy, alignedDKIM = checkDMARC(r.FromDomain, r, dmarc.Lookup)
+	if alignedDKIM != "" {
+		r.DKIMDomain = alignedDKIM
+	}
 	return r
 }
 
@@ -109,28 +117,40 @@ func checkSPF(ip net.IP, mailFrom string) (Status, string, string) {
 	}
 }
 
-func checkDKIM(raw []byte) (Status, string, string) {
+func checkDKIM(raw []byte) (Status, string, []string) {
 	vers, err := dkim.Verify(bytes.NewReader(raw))
 	if err != nil {
 		if errors.Is(err, dkim.ErrTooManySignatures) {
 			// Verify still returns the results it computed; use them.
 		} else {
-			return StatusNone, fmt.Sprintf("error: %v", err), ""
+			return StatusNone, fmt.Sprintf("error: %v", err), nil
 		}
 	}
 	if len(vers) == 0 {
-		return StatusNone, "no signature", ""
+		return StatusNone, "no signature", nil
 	}
-	var firstErr error
+	var (
+		domains  []string
+		seen     = make(map[string]struct{}, len(vers))
+		firstErr error
+	)
 	for _, v := range vers {
 		if v.Err == nil {
-			return StatusPass, "", v.Domain
+			d := strings.ToLower(strings.TrimSpace(v.Domain))
+			if _, ok := seen[d]; !ok {
+				seen[d] = struct{}{}
+				domains = append(domains, d)
+			}
+			continue
 		}
 		if firstErr == nil {
 			firstErr = v.Err
 		}
 	}
-	return StatusFail, fmt.Sprintf("invalid signature: %v", firstErr), ""
+	if len(domains) > 0 {
+		return StatusPass, "", domains
+	}
+	return StatusFail, fmt.Sprintf("invalid signature: %v", firstErr), nil
 }
 
 // fromDomain extracts the domain of the first From: header address.
@@ -150,25 +170,65 @@ func fromDomain(raw []byte) string {
 	return strings.ToLower(addrs[0].Address[at+1:])
 }
 
-func checkDMARC(from string, r Results) (Status, string, string) {
-	if from == "" {
-		return StatusNone, "no From domain", ""
+// lookupDMARC queries the From domain's DMARC record, falling back to its
+// organizational domain per RFC 7489 section 6.6.3 when no record exists for
+// the subdomain.
+func lookupDMARC(from string, lookup func(string) (*dmarc.Record, error)) (rec *dmarc.Record, usedOrg bool, err error) {
+	rec, err = lookup(from)
+	if err == nil {
+		return rec, false, nil
 	}
-	rec, err := dmarc.Lookup(from)
+	if !errors.Is(err, dmarc.ErrNoPolicy) {
+		return nil, false, err
+	}
+	org, orgErr := publicsuffix.EffectiveTLDPlusOne(from)
+	if orgErr != nil || strings.EqualFold(org, from) {
+		return nil, false, dmarc.ErrNoPolicy
+	}
+	rec, err = lookup(org)
 	if err != nil {
-		return StatusNone, fmt.Sprintf("lookup error: %v", err), ""
+		return nil, true, err
+	}
+	return rec, true, nil
+}
+
+func checkDMARC(from string, r Results, lookup func(string) (*dmarc.Record, error)) (Status, string, string, string) {
+	if from == "" {
+		return StatusNone, "no From domain", "", ""
+	}
+	rec, usedOrg, err := lookupDMARC(from, lookup)
+	if err != nil {
+		if errors.Is(err, dmarc.ErrNoPolicy) {
+			return StatusNone, "no DMARC record", "", ""
+		}
+		return StatusNone, fmt.Sprintf("lookup error: %v", err), "", ""
 	}
 	if rec == nil {
-		return StatusNone, "no DMARC record", ""
+		return StatusNone, "no DMARC record", "", ""
 	}
 	pol := string(rec.Policy)
+	if usedOrg && rec.SubdomainPolicy != "" {
+		pol = string(rec.SubdomainPolicy)
+	}
 
 	spfOK := r.SPF == StatusPass && aligned(r.SPFDomain, from, rec.SPFAlignment)
-	dkimOK := r.DKIM == StatusPass && aligned(r.DKIMDomain, from, rec.DKIMAlignment)
-	if spfOK || dkimOK {
-		return StatusPass, "", pol
+	var alignedDKIM string
+	if r.DKIM == StatusPass {
+		domains := r.DKIMDomains
+		if len(domains) == 0 && r.DKIMDomain != "" {
+			domains = []string{r.DKIMDomain}
+		}
+		for _, d := range domains {
+			if aligned(d, from, rec.DKIMAlignment) {
+				alignedDKIM = d
+				break
+			}
+		}
 	}
-	return StatusFail, "no aligned SPF or DKIM pass", pol
+	if spfOK || alignedDKIM != "" {
+		return StatusPass, "", pol, alignedDKIM
+	}
+	return StatusFail, "no aligned SPF or DKIM pass", pol, ""
 }
 
 // aligned reports whether domain a is aligned with domain b per RFC 7489
@@ -210,32 +270,43 @@ func (p Policy) Decide(r Results) Action {
 // for injection into the stored message.
 func (r Results) AuthResultsHeader(authservID string) string {
 	var b strings.Builder
-	b.WriteString(authservID)
+	b.WriteString(sanitizeHeaderToken(authservID))
 	fmt.Fprintf(&b, ";\n\tspf=%s", r.SPF)
 	if r.SPFDetail != "" {
 		fmt.Fprintf(&b, " reason=%q", r.SPFDetail)
 	}
-	if r.SPFDomain != "" {
-		fmt.Fprintf(&b, " smtp.mailfrom=%s", r.SPFDomain)
+	if d := sanitizeHeaderToken(r.SPFDomain); d != "" {
+		fmt.Fprintf(&b, " smtp.mailfrom=%s", d)
 	}
 	fmt.Fprintf(&b, ";\n\tdkim=%s", r.DKIM)
 	if r.DKIMDetail != "" {
 		fmt.Fprintf(&b, " reason=%q", r.DKIMDetail)
 	}
-	if r.DKIMDomain != "" {
-		fmt.Fprintf(&b, " header.d=%s", r.DKIMDomain)
+	if d := sanitizeHeaderToken(r.DKIMDomain); d != "" {
+		fmt.Fprintf(&b, " header.d=%s", d)
 	}
 	fmt.Fprintf(&b, ";\n\tdmarc=%s", r.DMARC)
 	if r.DMARCDetail != "" {
 		fmt.Fprintf(&b, " reason=%q", r.DMARCDetail)
 	}
-	if r.DMARCPolicy != "" {
-		fmt.Fprintf(&b, " policy.published=%s", r.DMARCPolicy)
+	if p := sanitizeHeaderToken(r.DMARCPolicy); p != "" {
+		fmt.Fprintf(&b, " policy.published=%s", p)
 	}
-	if r.FromDomain != "" {
-		fmt.Fprintf(&b, " header.from=%s", r.FromDomain)
+	if d := sanitizeHeaderToken(r.FromDomain); d != "" {
+		fmt.Fprintf(&b, " header.from=%s", d)
 	}
 	return b.String()
+}
+
+// sanitizeHeaderToken strips CR/LF and whitespace from unquoted header tokens
+// derived from remote SMTP input to prevent header injection.
+func sanitizeHeaderToken(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == ';' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // SpamStatusHeader renders a short X-Spam-Status style summary.

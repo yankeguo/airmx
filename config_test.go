@@ -18,6 +18,8 @@ func writeConfig(t *testing.T, body string) string {
 	return p
 }
 
+const testPasswordHash = "$2a$10$pTTiHW/foxx70h2zysQ27ekEje3MuE39DlVa1cEZmhRX3KH.HE6My"
+
 const validConfig = `
 domain: mail.example.com
 smtp_listen: ":2525"
@@ -28,7 +30,7 @@ recipients:
   - "*@lists.example.com"
 web:
   username: admin
-  password_bcrypt: "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+  password_bcrypt: "` + testPasswordHash + `"
 policy:
   spf_fail: reject
   spf_softfail: spam
@@ -64,10 +66,14 @@ func TestLoadConfigDefaults(t *testing.T) {
 
 func TestLoadConfigInvalid(t *testing.T) {
 	cases := map[string]string{
-		"missing domain": strings.Replace(validConfig, "domain: mail.example.com\n", "", 1),
-		"bad recipient":  strings.Replace(validConfig, `  - "me@example.com"`, `  - "not-an-address"`, 1),
-		"bad bcrypt":     strings.Replace(validConfig, "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", "plainpassword", 1),
-		"bad policy":     strings.Replace(validConfig, "dmarc_fail: reject", "dmarc_fail: shredder", 1),
+		"missing domain":          strings.Replace(validConfig, "domain: mail.example.com\n", "", 1),
+		"domain with whitespace":  strings.Replace(validConfig, "domain: mail.example.com", "domain: mail example.com", 1),
+		"bad recipient":           strings.Replace(validConfig, `  - "me@example.com"`, `  - "not-an-address"`, 1),
+		"empty local recipient":   strings.Replace(validConfig, `  - "me@example.com"`, `  - "@example.com"`, 1),
+		"empty domain recipient":  strings.Replace(validConfig, `  - "me@example.com"`, `  - "me@"`, 1),
+		"slash in recipient":      strings.Replace(validConfig, `  - "me@example.com"`, `  - "a/b@example.com"`, 1),
+		"bad bcrypt":              strings.Replace(validConfig, testPasswordHash, "plainpassword", 1),
+		"bad policy":              strings.Replace(validConfig, "dmarc_fail: reject", "dmarc_fail: shredder", 1),
 		"empty recipients": strings.NewReplacer(
 			`  - "me@example.com"`, "",
 			`  - "*@lists.example.com"`, "",
@@ -93,7 +99,15 @@ func TestAcceptsRecipient(t *testing.T) {
 			t.Errorf("expected %s to be accepted", a)
 		}
 	}
-	rejects := []string{"other@example.com", "me@evil-example.com", "a@b.com", "lists.example.com"}
+	rejects := []string{
+		"other@example.com",
+		"me@evil-example.com",
+		"a@b.com",
+		"lists.example.com",
+		"@lists.example.com",
+		"a@b@lists.example.com",
+		"../a@lists.example.com",
+	}
 	for _, a := range rejects {
 		if cfg.AcceptsRecipient(a) {
 			t.Errorf("expected %s to be rejected", a)
@@ -103,8 +117,7 @@ func TestAcceptsRecipient(t *testing.T) {
 
 // Guard against the test bcrypt hash drifting from its known password.
 func TestTestHashMatchesPassword(t *testing.T) {
-	hash := "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte("password")) != nil {
-		t.Skip("test fixture hash no longer matches 'password'")
+	if err := bcrypt.CompareHashAndPassword([]byte(testPasswordHash), []byte("password")); err != nil {
+		t.Fatalf("test fixture hash does not match 'password': %v", err)
 	}
 }

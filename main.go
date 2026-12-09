@@ -2,15 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"mime"
+	"net/http"
 	"net/mail"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
+	"time"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 	"github.com/yankeguo/airmx/internal/maildir"
@@ -61,36 +65,80 @@ func main() {
 		log.Printf("push: web push enabled (%d subscriptions)", pushSvc.Count())
 	}
 
-	var onDeliver func(raw []byte)
+	var (
+		pushWG    sync.WaitGroup
+		onDeliver func(raw []byte)
+	)
 	if pushSvc != nil {
-		onDeliver = func(raw []byte) { go notifyPush(pushSvc, raw) }
+		onDeliver = func(raw []byte) {
+			pushWG.Add(1)
+			go func() {
+				defer pushWG.Done()
+				notifyPush(pushSvc, raw)
+			}()
+		}
 	}
+
+	smtpSrv, err := smtpserver.New(cfg.SMTPListen, smtpserver.Options{
+		Domain:           cfg.Domain,
+		Policy:           cfg.Policy,
+		AcceptsRecipient: cfg.AcceptsRecipient,
+		Store:            store,
+		TLSCertDir:       cfg.TLSCertDir,
+		OnDeliver:        onDeliver,
+	})
+	if err != nil {
+		log.Fatalf("smtp: %v", err)
+	}
+	webSrv := web.New(store, cfg.Web.Username, cfg.Web.PasswordBcrypt, pushSvc, assetVersion)
 
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- smtpserver.ListenAndServe(cfg.SMTPListen, smtpserver.Options{
-			Domain:           cfg.Domain,
-			Policy:           cfg.Policy,
-			AcceptsRecipient: cfg.AcceptsRecipient,
-			Store:            store,
-			TLSCertDir:       cfg.TLSCertDir,
-			OnDeliver:        onDeliver,
-		})
+		if err := smtpSrv.ListenAndServe(); err != nil {
+			errCh <- fmt.Errorf("smtp: %w", err)
+		}
 	}()
 	go func() {
-		errCh <- web.New(store, cfg.Web.Username, cfg.Web.PasswordBcrypt, pushSvc, assetVersion).ListenAndServe(cfg.WebListen)
+		if err := webSrv.ListenAndServe(cfg.WebListen); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("web: %w", err)
+		}
 	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	// Maildir delivery is atomic, so exiting on signal without draining
-	// connections is safe.
 	select {
 	case err := <-errCh:
 		log.Fatalf("server exited: %v", err)
 	case sig := <-sigCh:
 		log.Printf("received %v, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := smtpSrv.Shutdown(ctx); err != nil {
+				log.Printf("smtp shutdown: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := webSrv.Shutdown(ctx); err != nil {
+				log.Printf("web shutdown: %v", err)
+			}
+		}()
+		wg.Wait()
+		pushDone := make(chan struct{})
+		go func() {
+			defer close(pushDone)
+			pushWG.Wait()
+		}()
+		select {
+		case <-pushDone:
+		case <-ctx.Done():
+			log.Printf("push shutdown: timed out waiting for notifications")
+		}
 	}
 }
 
@@ -117,21 +165,13 @@ func cmdGenpushkey() {
 }
 
 // notifyPush sends a Web Push notification for a freshly delivered message,
-// with the sender and subject as the body (best-effort header decoding).
+// with the sender and subject as the body (best-effort header decoding,
+// including non-UTF-8 charsets like GB2312/GBK/Big5).
 func notifyPush(svc *push.Service, raw []byte) {
 	var from, subject string
 	if msg, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil {
-		wd := new(mime.WordDecoder)
-		subject, _ = wd.DecodeHeader(msg.Header.Get("Subject"))
-		if a, err := mail.ParseAddress(msg.Header.Get("From")); err == nil {
-			if name, _ := wd.DecodeHeader(a.Name); name != "" {
-				from = name + " <" + a.Address + ">"
-			} else {
-				from = a.Address
-			}
-		} else {
-			from, _ = wd.DecodeHeader(msg.Header.Get("From"))
-		}
+		subject = maildir.DecodeHeader(msg.Header.Get("Subject"))
+		from = maildir.FormatAddress(msg.Header.Get("From"))
 	}
 	body := from
 	if subject != "" {

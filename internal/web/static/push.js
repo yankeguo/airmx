@@ -18,9 +18,12 @@
 
   function render(on) {
     btn.dataset.on = on ? "1" : "";
-    btn.innerHTML =
-      '<i class="bi ' + (on ? "bi-bell-fill" : "bi-bell") + ' me-1"></i>' +
-      (on ? btn.dataset.labelOff : btn.dataset.labelOn);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    var icon = document.createElement("i");
+    icon.className = "bi " + (on ? "bi-bell-fill" : "bi-bell") + " me-1";
+    icon.setAttribute("aria-hidden", "true");
+    var label = document.createTextNode(on ? btn.dataset.labelOff : btn.dataset.labelOn);
+    btn.replaceChildren(icon, label);
   }
 
   function postJSON(url, body) {

@@ -8,6 +8,7 @@
 package maildir
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -18,12 +19,15 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	htmlcharset "golang.org/x/net/html/charset"
 )
+
+// ErrInvalidID is returned when a message ID fails path-safety validation.
+var ErrInvalidID = errors.New("invalid message reference")
 
 // Message is a summary of a stored message for listing.
 type Message struct {
@@ -47,7 +51,7 @@ func New(root string) *Store { return &Store{root: root} }
 // Deliver atomically stores msg for recipient and returns the message ID.
 func (s *Store) Deliver(recipient string, msg []byte) (string, error) {
 	recipient = strings.ToLower(strings.TrimSpace(recipient))
-	if recipient == "" || strings.ContainsAny(recipient, `/\`) {
+	if !validPathSegment(recipient) {
 		return "", fmt.Errorf("invalid recipient %q", recipient)
 	}
 	base := filepath.Join(s.root, recipient)
@@ -61,14 +65,15 @@ func (s *Store) Deliver(recipient string, msg []byte) (string, error) {
 		return "", err
 	}
 	host, _ := os.Hostname()
-	id := fmt.Sprintf("%d.%d.%s.%s", time.Now().UnixNano(), os.Getpid(), host, hex.EncodeToString(randPart[:]))
+	id := fmt.Sprintf("%d.%d.%s.%s", time.Now().UnixNano(), os.Getpid(), sanitizeHost(host), hex.EncodeToString(randPart[:]))
 
 	tmpPath := filepath.Join(base, "tmp", id)
 	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return "", err
 	}
-	if _, err := f.Write(msg); err == nil {
+	_, err = f.Write(msg)
+	if err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
@@ -131,7 +136,17 @@ func (s *Store) List() ([]Message, error) {
 			}
 		}
 	}
-	sort.Slice(msgs, func(i, j int) bool { return msgs[i].Date.After(msgs[j].Date) })
+	slices.SortFunc(msgs, func(a, b Message) int {
+		if a.Date.After(b.Date) {
+			return -1
+		}
+		if b.Date.After(a.Date) {
+			return 1
+		}
+		// Break equal-timestamp (or dateless) ties deterministically, newest
+		// delivered first (IDs start with UnixNano).
+		return cmp.Compare(b.ID, a.ID)
+	})
 	return msgs, nil
 }
 
@@ -139,27 +154,51 @@ func (s *Store) List() ([]Message, error) {
 // non-UTF-8 charsets such as GB2312/Big5 (stdlib alone handles only UTF-8).
 var headerDecoder = &mime.WordDecoder{CharsetReader: htmlcharset.NewReaderLabel}
 
-func decodeHeader(s string) string {
+// DecodeHeader decodes RFC 2047 encoded-words in a header value, falling back
+// to the raw string on error.
+func DecodeHeader(s string) string {
 	if d, err := headerDecoder.DecodeHeader(s); err == nil {
 		return d
 	}
 	return s
 }
 
-func fillHeaders(m *Message, h mail.Header) {
-	m.Subject = decodeHeader(h.Get("Subject"))
-	if addr, err := mail.ParseAddress(h.Get("From")); err == nil {
-		name := decodeHeader(addr.Name)
-		if name != "" {
-			m.From = name + " <" + addr.Address + ">"
-		} else {
-			m.From = addr.Address
-		}
-	} else {
-		// Even when the address structure is unparseable, the raw header
-		// may still contain decodable encoded-words.
-		m.From = decodeHeader(h.Get("From"))
+// FormatAddress parses a single RFC 5322 address header and decodes any
+// RFC 2047 encoded-words in its display name.
+func FormatAddress(raw string) string {
+	if addr, err := mail.ParseAddress(raw); err == nil {
+		return formatParsedAddress(addr)
 	}
+	// Even when the address structure is unparseable, the raw header may
+	// still contain decodable encoded-words.
+	return DecodeHeader(raw)
+}
+
+// FormatAddressList parses a comma-separated RFC 5322 address list header
+// (such as To or Cc) and decodes any RFC 2047 display names.
+func FormatAddressList(raw string) string {
+	addrs, err := mail.ParseAddressList(raw)
+	if err != nil || len(addrs) == 0 {
+		return DecodeHeader(raw)
+	}
+	parts := make([]string, len(addrs))
+	for i, addr := range addrs {
+		parts[i] = formatParsedAddress(addr)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatParsedAddress(addr *mail.Address) string {
+	name := DecodeHeader(addr.Name)
+	if name != "" {
+		return name + " <" + addr.Address + ">"
+	}
+	return addr.Address
+}
+
+func fillHeaders(m *Message, h mail.Header) {
+	m.Subject = DecodeHeader(h.Get("Subject"))
+	m.From = FormatAddress(h.Get("From"))
 	// Unparseable or missing Date leaves the zero time; the message then
 	// sorts oldest, which is acceptable for malformed mail.
 	if t, err := mail.ParseDate(h.Get("Date")); err == nil {
@@ -172,8 +211,8 @@ func fillHeaders(m *Message, h mail.Header) {
 
 // locate finds the full path of message id, scanning all recipients.
 func (s *Store) locate(id string) (path string, unread bool, err error) {
-	if !validID(id) {
-		return "", false, errors.New("invalid message reference")
+	if !validPathSegment(id) {
+		return "", false, ErrInvalidID
 	}
 	recipients, err := os.ReadDir(s.root)
 	if err != nil {
@@ -219,8 +258,62 @@ func (s *Store) Delete(id string) error {
 	return os.Remove(p)
 }
 
-func validID(id string) bool {
-	return id != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".."
+// DeleteAndNext removes message id and returns the ID of the next message in
+// List order (empty if id was the last message).
+func (s *Store) DeleteAndNext(id string) (string, error) {
+	p, _, err := s.locate(id)
+	if err != nil {
+		return "", err
+	}
+	var nextID string
+	if msgs, err := s.List(); err == nil {
+		for i, m := range msgs {
+			if m.ID == id {
+				if i+1 < len(msgs) {
+					nextID = msgs[i+1].ID
+				}
+				break
+			}
+		}
+	}
+	if err := os.Remove(p); err != nil {
+		// Retry locate once in case Open concurrently moved it from new/ to cur/.
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := s.Delete(id); err != nil {
+				return "", err
+			}
+			return nextID, nil
+		}
+		return "", err
+	}
+	return nextID, nil
+}
+
+func validPathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeHost(host string) string {
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "localhost"
+	}
+	return b.String()
 }
 
 // Reader opens a message for streaming (used for attachments).

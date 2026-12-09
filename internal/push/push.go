@@ -4,6 +4,7 @@
 package push
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -103,6 +104,9 @@ func (s *Service) Subscribe(raw json.RawMessage) error {
 func (s *Service) Unsubscribe(endpoint string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.subs[endpoint]; !ok {
+		return nil
+	}
 	delete(s.subs, endpoint)
 	return s.saveLocked()
 }
@@ -114,7 +118,7 @@ func (s *Service) Count() int {
 	return len(s.subs)
 }
 
-// saveLocked persists subscriptions atomically (tmp file + rename).
+// saveLocked persists subscriptions atomically (tmp file + sync + rename).
 func (s *Service) saveLocked() error {
 	subs := make([]*webpush.Subscription, 0, len(s.subs))
 	for _, sub := range s.subs {
@@ -124,11 +128,29 @@ func (s *Service) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.file + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(s.file), ".push_subs_*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.file)
+	tmp := f.Name()
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.file); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Notify sends a notification to every subscription. Both title variants
@@ -164,7 +186,11 @@ func (s *Service) Notify(titleZH, titleEN, body string) {
 		go func(sub *webpush.Subscription) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
-			resp, err := webpush.SendNotificationWithContext(ctx, payload, sub, &s.vapidOptions)
+			// webpush-go appends padding directly into the payload slice's
+			// backing array via bytes.NewBuffer, so each goroutine needs its
+			// own copy to avoid a data race.
+			opts := s.vapidOptions
+			resp, err := webpush.SendNotificationWithContext(ctx, bytes.Clone(payload), sub, &opts)
 			cancel()
 			if err != nil {
 				log.Printf("push: send to %s failed: %v", sub.Endpoint, err)

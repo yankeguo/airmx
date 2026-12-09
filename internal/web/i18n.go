@@ -18,8 +18,10 @@ type catalog struct {
 	Lang string // "zh" or "en"
 
 	// nav
-	Logout     string
-	LangSwitch string // label of the link switching to the other language
+	NavPrimary    string
+	NavPagination string
+	Logout        string
+	LangSwitch    string // label of the link switching to the other language
 
 	// message list
 	Inbox      string
@@ -62,6 +64,7 @@ type catalog struct {
 	Back               string
 	ToLabel            string
 	TabText            string
+	HTMLBodyTitle      string
 	Delete             string
 	ConfirmDeleteTitle string
 	ConfirmDelete      string
@@ -72,6 +75,8 @@ type catalog struct {
 var catalogs = map[string]catalog{
 	"zh": {
 		Lang:               "zh",
+		NavPrimary:         "主导航",
+		NavPagination:      "邮件分页",
 		Logout:             "退出",
 		LangSwitch:         "EN",
 		Inbox:              "收件箱",
@@ -106,6 +111,7 @@ var catalogs = map[string]catalog{
 		Back:               "返回",
 		ToLabel:            "发给",
 		TabText:            "纯文本",
+		HTMLBodyTitle:      "邮件 HTML 内容",
 		Delete:             "删除",
 		ConfirmDeleteTitle: "删除这封邮件",
 		ConfirmDelete:      "删除后无法恢复。",
@@ -114,6 +120,8 @@ var catalogs = map[string]catalog{
 	},
 	"en": {
 		Lang:               "en",
+		NavPrimary:         "Primary",
+		NavPagination:      "Pagination",
 		Logout:             "Log out",
 		LangSwitch:         "中文",
 		Inbox:              "Inbox",
@@ -148,6 +156,7 @@ var catalogs = map[string]catalog{
 		Back:               "Back",
 		ToLabel:            "To",
 		TabText:            "Plain text",
+		HTMLBodyTitle:      "HTML email content",
 		Delete:             "Delete",
 		ConfirmDeleteTitle: "Delete this message",
 		ConfirmDelete:      "This cannot be undone.",
@@ -171,10 +180,10 @@ func catalogFor(r *http.Request) catalog {
 }
 
 // negotiateLang picks "zh" or "en" from an Accept-Language header by
-// q-value; it returns "" when neither appears.
+// q-value; it returns "" when neither is acceptable.
 func negotiateLang(header string) string {
 	bestLang := ""
-	bestQ := -1.0
+	bestQ := 0.0
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -186,15 +195,20 @@ func negotiateLang(header string) string {
 			q = 0
 			for _, p := range strings.Split(part[i+1:], ";") {
 				if p = strings.TrimSpace(p); strings.HasPrefix(p, "q=") {
-					q, _ = strconv.ParseFloat(p[2:], 64)
+					if v, err := strconv.ParseFloat(p[2:], 64); err == nil && v >= 0 && v <= 1 {
+						q = v
+					}
 				}
 			}
 		}
+		if q <= 0 {
+			continue
+		}
 		var lang string
 		switch tag = strings.ToLower(tag); {
-		case strings.HasPrefix(tag, "zh"):
+		case tag == "zh" || strings.HasPrefix(tag, "zh-"):
 			lang = "zh"
-		case strings.HasPrefix(tag, "en"):
+		case tag == "en" || strings.HasPrefix(tag, "en-"):
 			lang = "en"
 		default:
 			continue
@@ -225,7 +239,10 @@ func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
 	back := "/"
 	if ref := r.Referer(); ref != "" {
 		if u, err := url.Parse(ref); err == nil && u.Host == r.Host {
-			back = u.RequestURI()
+			candidate := u.RequestURI()
+			if strings.HasPrefix(candidate, "/") && !strings.HasPrefix(candidate, "//") && !strings.HasPrefix(candidate, `/\`) {
+				back = candidate
+			}
 		}
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)

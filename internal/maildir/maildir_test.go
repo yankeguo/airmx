@@ -1,9 +1,12 @@
 package maildir
 
 import (
+	"errors"
+	"io/fs"
 	"net/mail"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testMessage = "From: Alice <alice@example.com>\r\n" +
@@ -129,15 +132,82 @@ func TestGB2312EncodedHeaders(t *testing.T) {
 
 func TestInvalidReferences(t *testing.T) {
 	s := New(t.TempDir())
-	if _, err := s.Deliver("bad/recipient@b.com", []byte("x")); err == nil {
-		t.Fatal("expected error for invalid recipient")
+	for _, rcpt := range []string{"bad/recipient@b.com", ".", "..", ""} {
+		if _, err := s.Deliver(rcpt, []byte("x")); err == nil {
+			t.Errorf("expected error for invalid recipient %q", rcpt)
+		}
 	}
 	for _, id := range []string{"../escape", "..", "a/b", ""} {
-		if _, err := s.Open(id); err == nil {
-			t.Errorf("expected error for id %q", id)
+		if _, err := s.Open(id); !errors.Is(err, ErrInvalidID) {
+			t.Errorf("Open(%q): got %v, want ErrInvalidID", id, err)
 		}
-		if err := s.Delete(id); err == nil {
-			t.Errorf("expected error for id %q", id)
+		if err := s.Delete(id); !errors.Is(err, ErrInvalidID) {
+			t.Errorf("Delete(%q): got %v, want ErrInvalidID", id, err)
 		}
+		if _, err := s.DeleteAndNext(id); !errors.Is(err, ErrInvalidID) {
+			t.Errorf("DeleteAndNext(%q): got %v, want ErrInvalidID", id, err)
+		}
+	}
+}
+
+func TestDeleteAndNext(t *testing.T) {
+	s := New(t.TempDir())
+	msgWithDate := func(subj, date string) []byte {
+		return []byte("From: a@example.com\r\nSubject: " + subj + "\r\nDate: " + date + "\r\n\r\nbody\r\n")
+	}
+
+	oldest, err := s.Deliver("me@example.com", msgWithDate("oldest", "Tue, 01 Jul 2025 10:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle, err := s.Deliver("me@example.com", msgWithDate("middle", "Tue, 01 Jul 2025 11:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newest, err := s.Deliver("me@example.com", msgWithDate("newest", "Tue, 01 Jul 2025 12:00:00 +0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := s.DeleteAndNext(newest)
+	if err != nil || next != middle {
+		t.Fatalf("DeleteAndNext(newest) = (%q, %v), want (%q, nil)", next, err, middle)
+	}
+	next, err = s.DeleteAndNext(middle)
+	if err != nil || next != oldest {
+		t.Fatalf("DeleteAndNext(middle) = (%q, %v), want (%q, nil)", next, err, oldest)
+	}
+	next, err = s.DeleteAndNext(oldest)
+	if err != nil || next != "" {
+		t.Fatalf("DeleteAndNext(oldest) = (%q, %v), want (\"\", nil)", next, err)
+	}
+	if _, err := s.DeleteAndNext("nonexistent"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("DeleteAndNext(nonexistent) err = %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestListTieBreakDeterministic(t *testing.T) {
+	s := New(t.TempDir())
+	// Two messages with identical Date must always order newest-delivered first.
+	id1, err := s.Deliver("me@example.com", []byte(testMessage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond)
+	id2, err := s.Deliver("me@example.com", []byte(testMessage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := mustList(t, s)
+	if len(msgs) != 2 || msgs[0].ID != id2 || msgs[1].ID != id1 {
+		t.Fatalf("order = [%s, %s], want [%s, %s]", msgs[0].ID, msgs[1].ID, id2, id1)
+	}
+}
+
+func TestFormatAddressList(t *testing.T) {
+	raw := "=?utf-8?B?5byg5LiJ?= <a@example.com>, b@example.com"
+	want := "张三 <a@example.com>, b@example.com"
+	if got := FormatAddressList(raw); got != want {
+		t.Fatalf("FormatAddressList = %q, want %q", got, want)
 	}
 }

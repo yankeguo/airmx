@@ -2,18 +2,18 @@
 <div class="card card-amx">
   <div class="card-body p-4">
   <div class="mail-toolbar">
-    <a class="btn btn-light btn-sm btn-pill btn-icon" href="/" aria-label="{{.T.Back}}"><i class="bi bi-arrow-left"></i><span class="d-none d-sm-inline">{{.T.Back}}</span></a>
+    <a class="btn btn-light btn-sm btn-pill btn-icon" href="/" aria-label="{{.T.Back}}"><i class="bi bi-arrow-left" aria-hidden="true"></i><span class="d-none d-sm-inline">{{.T.Back}}</span></a>
     <span class="flex-grow-1"></span>
-    <form method="post" action="/mail/{{.ID}}/delete"
+    <form method="post" action="/mail/{{urlesc .ID}}/delete"
           data-confirm="{{.T.ConfirmDelete}}"
           data-confirm-title="{{.T.ConfirmDeleteTitle}}"
           data-confirm-ok="{{.T.Delete}}"
           data-confirm-danger>
-      <button class="btn btn-outline-danger btn-sm btn-pill btn-icon" type="submit"><i class="bi bi-trash"></i><span class="d-none d-sm-inline">{{.T.Delete}}</span></button>
+      <button class="btn btn-outline-danger btn-sm btn-pill btn-icon" type="submit" aria-label="{{.T.Delete}}"><i class="bi bi-trash" aria-hidden="true"></i><span class="d-none d-sm-inline">{{.T.Delete}}</span></button>
     </form>
   </div>
   <header class="mail-head">
-    <h1 class="mail-subject">{{if .Subject}}{{.Subject}}{{else}}{{.T.NoSubject}}{{end}}{{if .Spam}} <span class="badge text-bg-warning spam-badge"><i class="bi bi-exclamation-triangle me-1"></i>{{.T.SpamBadge}}</span>{{end}}</h1>
+    <h1 class="mail-subject">{{if .Subject}}{{.Subject}}{{else}}{{.T.NoSubject}}{{end}}{{if .Spam}} <span class="badge text-bg-warning spam-badge"><i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>{{.T.SpamBadge}}</span>{{end}}</h1>
     <div class="mail-person">
       <span class="avatar avatar-lg" style="--hue:{{hue .From}}" aria-hidden="true">{{initial .From}}</span>
       <div class="min-w-0">
@@ -26,8 +26,8 @@
   {{if .HasHTML}}
   <div class="mail-bodybar">
     <ul class="nav nav-pills bodytabs" role="tablist">
-      <li class="nav-item"><button type="button" class="nav-link active" data-target="text"><i class="bi bi-card-text me-1"></i>{{.T.TabText}}</button></li>
-      <li class="nav-item"><button type="button" class="nav-link" data-target="html"><i class="bi bi-code-slash me-1"></i>HTML</button></li>
+      <li class="nav-item" role="presentation"><button type="button" id="tab-text" class="nav-link active" role="tab" aria-selected="true" aria-controls="mail-text" data-target="text"><i class="bi bi-card-text me-1" aria-hidden="true"></i>{{.T.TabText}}</button></li>
+      <li class="nav-item" role="presentation"><button type="button" id="tab-html" class="nav-link" role="tab" aria-selected="false" aria-controls="mail-html" tabindex="-1" data-target="html"><i class="bi bi-code-slash me-1" aria-hidden="true"></i>HTML</button></li>
     </ul>
   </div>
   {{end}}
@@ -35,20 +35,21 @@
   <!-- data-src + lazy src assignment: the HTML body (and its remote images,
        i.e. tracking pixels) is only fetched after the user explicitly
        switches to the HTML tab; the iframe always starts hidden. -->
-  <iframe id="mail-html" class="htmlbody"
+  <iframe id="mail-html" class="htmlbody" title="{{.T.HTMLBodyTitle}}"
+          role="tabpanel" aria-labelledby="tab-html"
           sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-          data-src="/mail/{{.ID}}/html" hidden></iframe>
+          data-src="/mail/{{urlesc .ID}}/html" hidden></iframe>
   {{end}}
   {{if .TextBody}}
-  <pre id="mail-text" class="body">{{.TextBody}}</pre>
+  <pre id="mail-text" class="body"{{if .HasHTML}} role="tabpanel" aria-labelledby="tab-text"{{end}}>{{.TextBody}}</pre>
   {{else if .HasHTML}}
-  <pre id="mail-text" class="body">{{.T.NoTextContent}}</pre>
+  <pre id="mail-text" class="body" role="tabpanel" aria-labelledby="tab-text">{{.T.NoTextContent}}</pre>
   {{end}}
   {{if .Attach}}
   <h2 class="attach-heading">{{.T.Attachments}}</h2>
   <div class="attach-grid">
     {{range .Attach}}
-    <a class="attach-item" href="/mail/{{$.ID}}/attach/{{.N}}">
+    <a class="attach-item" href="/mail/{{urlesc $.ID}}/attach/{{.N}}">
       <span class="attach-icon" aria-hidden="true"><i class="bi {{fileicon .Type}}"></i></span>
       <span class="attach-main">
         <span class="attach-name">{{.Filename}}</span>
@@ -61,37 +62,4 @@
   {{end}}
   </div>
 </div>
-<script>
-(function () {
-  var frame = document.getElementById("mail-html");
-  // HTML/plain-text tab toggle. The iframe src is assigned lazily on first
-  // activation so remote images are never fetched for the text view.
-  var tabs = document.querySelectorAll(".bodytabs button");
-  tabs.forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      tabs.forEach(function (b) { b.classList.toggle("active", b === btn); });
-      var showHTML = btn.dataset.target === "html";
-      if (showHTML && frame && !frame.src && frame.dataset.src) {
-        frame.src = frame.dataset.src;
-      }
-      if (frame) frame.hidden = !showHTML;
-      document.getElementById("mail-text").hidden = showHTML;
-    });
-  });
-  // The HTML iframe is never loaded automatically; plain text (real or
-  // derived from the HTML server-side) is always the default view.
-  // Grow the iframe to its content height; the sandboxed document is
-  // same-origin (scripts are blocked by its CSP, not by the sandbox).
-  if (frame) {
-    frame.addEventListener("load", function () {
-      try {
-        var doc = frame.contentDocument;
-        if (doc && doc.documentElement) {
-          frame.style.height = doc.documentElement.scrollHeight + "px";
-        }
-      } catch (e) { /* keep the default height */ }
-    });
-  }
-})();
-</script>
 {{template "foot" .}}

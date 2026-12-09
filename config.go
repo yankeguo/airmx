@@ -54,8 +54,9 @@ func LoadConfig(path string) (*Config, error) {
 
 func (c *Config) Validate() error {
 	var errs []error
-	if c.Domain == "" {
-		errs = append(errs, errors.New("domain is required"))
+	c.Domain = strings.TrimSpace(c.Domain)
+	if c.Domain == "" || strings.ContainsAny(c.Domain, " \t\r\n") {
+		errs = append(errs, errors.New("domain is required and must not contain whitespace"))
 	}
 	if c.SMTPListen == "" {
 		c.SMTPListen = ":25"
@@ -71,7 +72,7 @@ func (c *Config) Validate() error {
 	}
 	for i, r := range c.Recipients {
 		r = strings.ToLower(strings.TrimSpace(r))
-		if r == "" || !strings.Contains(r, "@") {
+		if !validRecipientPattern(r) {
 			errs = append(errs, fmt.Errorf("recipients[%d]: %q is not a valid address or pattern", i, r))
 			continue
 		}
@@ -93,29 +94,47 @@ func (c *Config) Validate() error {
 			errs = append(errs, errors.New("web.push.vapid_private_key is required"))
 		}
 	}
-	for name, a := range map[string]mailauth.Action{
-		"policy.spf_fail":     c.Policy.SPFFail,
-		"policy.spf_softfail": c.Policy.SPFSoftfail,
-		"policy.dkim_fail":    c.Policy.DKIMFail,
-		"policy.dmarc_fail":   c.Policy.DMARCFail,
-		"policy.default":      c.Policy.Default,
+	for _, p := range []struct {
+		name   string
+		action mailauth.Action
+	}{
+		{"policy.spf_fail", c.Policy.SPFFail},
+		{"policy.spf_softfail", c.Policy.SPFSoftfail},
+		{"policy.dkim_fail", c.Policy.DKIMFail},
+		{"policy.dmarc_fail", c.Policy.DMARCFail},
+		{"policy.default", c.Policy.Default},
 	} {
-		if !a.Valid() {
-			errs = append(errs, fmt.Errorf("%s must be one of reject/spam/inbox, got %q", name, a))
+		if !p.action.Valid() {
+			errs = append(errs, fmt.Errorf("%s must be one of reject/spam/inbox, got %q", p.name, p.action))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func validRecipientPattern(r string) bool {
+	if r == "" || strings.ContainsAny(r, " \t\r\n/\\") {
+		return false
+	}
+	at := strings.IndexByte(r, '@')
+	if at <= 0 || at == len(r)-1 || strings.LastIndexByte(r, '@') != at {
+		return false
+	}
+	return true
 }
 
 // AcceptsRecipient reports whether addr matches the configured recipient
 // allowlist. Entries may be exact addresses or "*@domain" wildcards.
 func (c *Config) AcceptsRecipient(addr string) bool {
 	addr = strings.ToLower(strings.TrimSpace(addr))
+	if !validRecipientPattern(addr) {
+		return false
+	}
+	at := strings.IndexByte(addr, '@')
 	for _, r := range c.Recipients {
 		if r == addr {
 			return true
 		}
-		if strings.HasPrefix(r, "*@") && strings.HasSuffix(addr, r[1:]) {
+		if strings.HasPrefix(r, "*@") && addr[at:] == r[1:] {
 			return true
 		}
 	}

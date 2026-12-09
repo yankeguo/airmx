@@ -22,19 +22,19 @@ const (
 	sessionMaxAge     = 7 * 24 * time.Hour
 )
 
-// sessionKey derives the cookie encryption key from the configured password
-// hash. Changing the password invalidates all sessions.
-func (s *Server) sessionKey() []byte {
-	sum := sha256.Sum256(append([]byte("airmx-session:"), s.passwordHash...))
-	return sum[:]
+// sessionAEAD returns the AES-GCM cipher derived from the configured password
+// hash, initializing it once. Changing the password invalidates all sessions.
+func (s *Server) sessionAEAD() cipher.AEAD {
+	s.gcmOnce.Do(func() {
+		sum := sha256.Sum256(append([]byte("airmx-session:"), s.passwordHash...))
+		s.gcm = must(cipher.NewGCM(must(aes.NewCipher(sum[:]))))
+	})
+	return s.gcm
 }
 
 // seal encrypts and authenticates a session payload for the cookie.
 func (s *Server) seal(payload string) (string, error) {
-	gcm, err := cipher.NewGCM(must(aes.NewCipher(s.sessionKey())))
-	if err != nil {
-		return "", err
-	}
+	gcm := s.sessionAEAD()
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
@@ -49,10 +49,7 @@ func (s *Server) open(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	gcm, err := cipher.NewGCM(must(aes.NewCipher(s.sessionKey())))
-	if err != nil {
-		return "", err
-	}
+	gcm := s.sessionAEAD()
 	if len(raw) < gcm.NonceSize() {
 		return "", errors.New("cookie too short")
 	}
@@ -144,6 +141,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cat := catalogFor(r)
 	if r.Method == http.MethodGet {
 		s.render(w, "login.html", map[string]any{"T": cat})
@@ -154,8 +152,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, p := r.PostForm.Get("username"), r.PostForm.Get("password")
-	if subtle.ConstantTimeCompare([]byte(u), []byte(s.username)) != 1 ||
-		bcrypt.CompareHashAndPassword(s.passwordHash, []byte(p)) != nil {
+	// Evaluate both checks without short-circuiting so response timing does
+	// not distinguish an unknown username from a wrong password.
+	userOK := subtle.ConstantTimeCompare([]byte(u), []byte(s.username)) == 1
+	passOK := bcrypt.CompareHashAndPassword(s.passwordHash, []byte(p)) == nil
+	if !userOK || !passOK {
 		s.render(w, "login.html", map[string]any{"T": cat, "Error": cat.ErrBadCredentials})
 		return
 	}
@@ -168,5 +169,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	s.clearSessionCookie(w, r)
+	w.Header().Set("Clear-Site-Data", `"cache"`)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }

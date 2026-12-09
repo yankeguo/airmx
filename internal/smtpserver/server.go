@@ -3,13 +3,16 @@ package smtpserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	smtp "github.com/emersion/go-smtp"
 	"github.com/yankeguo/airmx/internal/mailauth"
@@ -18,6 +21,11 @@ import (
 
 // MaxMessageBytes caps the size of a single DATA payload.
 const MaxMessageBytes = 25 << 20
+
+const (
+	smtpReadTimeout  = 60 * time.Second
+	smtpWriteTimeout = 60 * time.Second
+)
 
 // Options carries everything the receiver needs from the configuration.
 type Options struct {
@@ -65,6 +73,7 @@ func (s *session) Mail(from string, _ *smtp.MailOptions) error {
 }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
+	to = strings.ToLower(strings.TrimSpace(to))
 	if !s.opts.AcceptsRecipient(to) {
 		return &smtp.SMTPError{
 			Code:         550,
@@ -72,11 +81,20 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 			Message:      "recipient rejected",
 		}
 	}
-	s.rcpts = append(s.rcpts, strings.ToLower(to))
+	if !slices.Contains(s.rcpts, to) {
+		s.rcpts = append(s.rcpts, to)
+	}
 	return nil
 }
 
 func (s *session) Data(r io.Reader) error {
+	if len(s.rcpts) == 0 {
+		return &smtp.SMTPError{
+			Code:         503,
+			EnhancedCode: smtp.EnhancedCode{5, 5, 1},
+			Message:      "no valid recipients",
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(r, MaxMessageBytes+1))
 	if err != nil {
 		return err
@@ -132,28 +150,57 @@ func injectHeaders(raw []byte, domain string, res mailauth.Results, action maila
 	return b.Bytes()
 }
 
-// ListenAndServe runs the SMTP server on addr until the server is closed.
-func ListenAndServe(addr string, opts Options) error {
+// Server wraps go-smtp's Server with airmx's inbound policy and lifecycle
+// hooks.
+type Server struct {
+	srv *smtp.Server
+}
+
+// New configures an inbound SMTP server ready to listen on addr.
+func New(addr string, opts Options) (*Server, error) {
 	s := smtp.NewServer(&backend{opts: opts})
 	s.Addr = addr
 	s.Domain = opts.Domain
 	s.MaxMessageBytes = MaxMessageBytes
 	s.MaxRecipients = 50
+	s.ReadTimeout = smtpReadTimeout
+	s.WriteTimeout = smtpWriteTimeout
 	if opts.TLSCertDir != "" {
 		cr, err := NewCertReloader(
 			filepath.Join(opts.TLSCertDir, opts.Domain+".crt"),
 			filepath.Join(opts.TLSCertDir, opts.Domain+".key"),
 		)
 		if err != nil {
-			return fmt.Errorf("tls: %w", err)
+			return nil, fmt.Errorf("tls: %w", err)
 		}
 		s.TLSConfig = &tls.Config{
 			GetCertificate: cr.GetCertificate,
 			MinVersion:     tls.VersionTLS12,
 		}
 	}
+	return &Server{srv: s}, nil
+}
+
+// ListenAndServe runs the SMTP server until Shutdown/Close is called or an
+// error occurs.
+func (s *Server) ListenAndServe() error {
 	// AUTH is not advertised because session does not implement AuthSession;
 	// this server only receives mail.
-	log.Printf("smtp: listening on %s", addr)
+	log.Printf("smtp: listening on %s", s.srv.Addr)
+	return s.srv.ListenAndServe()
+}
+
+// Shutdown gracefully stops accepting new connections and waits for active
+// sessions to finish until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.srv.Shutdown(ctx)
+}
+
+// ListenAndServe runs the SMTP server on addr until the server is closed.
+func ListenAndServe(addr string, opts Options) error {
+	s, err := New(addr, opts)
+	if err != nil {
+		return err
+	}
 	return s.ListenAndServe()
 }

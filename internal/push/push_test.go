@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
@@ -105,9 +106,9 @@ func testSubKeys(t *testing.T) map[string]string {
 // httptest push service: the encrypted payload must arrive, and a 410
 // response must prune the subscription.
 func TestNotifyDeliversAndPrunes(t *testing.T) {
-	var got int
+	var got atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got++
+		got.Add(1)
 		if r.Header.Get("Authorization") == "" {
 			t.Error("missing VAPID Authorization header")
 		}
@@ -148,8 +149,8 @@ func TestNotifyDeliversAndPrunes(t *testing.T) {
 
 	s.Notify("新邮件", "New mail", "alice@example.com — hello")
 
-	if got != 2 {
-		t.Fatalf("want 2 push requests, got %d", got)
+	if got.Load() != 2 {
+		t.Fatalf("want 2 push requests, got %d", got.Load())
 	}
 	if s.Count() != 1 {
 		t.Fatalf("want 1 subscription after pruning the gone one, got %d", s.Count())

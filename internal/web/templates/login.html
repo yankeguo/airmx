@@ -1,69 +1,42 @@
 <!doctype html>
 <html lang="{{.T.Lang}}">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8f9fa">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#212529">
 <title>{{.T.LoginTitle}}</title>
-<link rel="icon" type="image/svg+xml" href="{{asset "/static/favicon.svg"}}">
-<script>
-(function () {
-  var mq = window.matchMedia("(prefers-color-scheme: dark)");
-  var apply = function () { document.documentElement.dataset.bsTheme = mq.matches ? "dark" : "light"; };
-  apply();
-  mq.addEventListener("change", apply);
-})();
-</script>
-<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" rel="stylesheet"
-      integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
-<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.13.1/font/bootstrap-icons.min.css" rel="stylesheet"
-      integrity="sha384-CK2SzKma4jA5H/MXDUU7i1TqZlCFaD4T01vtyDFvPlD97JQyS+IsSh1nI2EFbpyk" crossorigin="anonymous">
-<link rel="stylesheet" href="{{asset "/static/style.css"}}">
+{{template "head-assets" .}}
 </head>
 <body class="login-wrap">
+<main class="w-100 d-flex justify-content-center">
 <div class="card login-card">
   <div class="card-body p-4 p-sm-5">
     <div class="text-center mb-4">
-      <span class="login-logo mb-3"><i class="bi bi-envelope-at"></i></span>
+      <span class="login-logo mb-3" aria-hidden="true"><i class="bi bi-envelope-at"></i></span>
       <h1 class="h4 fw-bold mb-1">{{.T.LoginHeading}}</h1>
       <p class="text-secondary mb-0">{{.T.LoginHint}}</p>
     </div>
-    {{if .Error}}<div class="alert alert-danger d-flex align-items-center py-2 login-alert" role="alert"><i class="bi bi-exclamation-triangle-fill me-2"></i>{{.Error}}</div>{{end}}
+    {{if .Error}}<div id="login-error" class="alert alert-danger d-flex align-items-center py-2 login-alert" role="alert"><i class="bi bi-exclamation-triangle-fill me-2" aria-hidden="true"></i>{{.Error}}</div>{{end}}
     <form method="post" action="/login">
       <div class="mb-3">
         <label class="form-label" for="username">{{.T.Username}}</label>
         <div class="input-affix">
           <i class="bi bi-person" aria-hidden="true"></i>
-          <input class="form-control form-control-lg" id="username" name="username" autocomplete="username" required autofocus>
+          <input class="form-control form-control-lg" id="username" name="username" autocomplete="username"{{if .Error}} aria-invalid="true" aria-describedby="login-error"{{end}} required autofocus>
         </div>
       </div>
       <div class="mb-4">
         <label class="form-label" for="password">{{.T.Password}}</label>
         <div class="input-affix">
           <i class="bi bi-key" aria-hidden="true"></i>
-          <input class="form-control form-control-lg has-trail" id="password" name="password" type="password" autocomplete="current-password" required>
-          <button type="button" class="trail" id="pw-toggle" aria-label="{{.T.ShowPassword}}" data-show="{{.T.ShowPassword}}" data-hide="{{.T.HidePassword}}">
+          <input class="form-control form-control-lg has-trail" id="password" name="password" type="password" autocomplete="current-password"{{if .Error}} aria-invalid="true" aria-describedby="login-error"{{end}} required>
+          <button type="button" class="trail" id="pw-toggle" aria-pressed="false" aria-label="{{.T.ShowPassword}}" data-show="{{.T.ShowPassword}}" data-hide="{{.T.HidePassword}}">
             <i class="bi bi-eye" aria-hidden="true"></i>
           </button>
         </div>
       </div>
-      <button type="submit" class="btn btn-primary btn-lg w-100"><i class="bi bi-box-arrow-in-right me-1"></i>{{.T.SignIn}}</button>
+      <button type="submit" class="btn btn-primary btn-lg w-100"><i class="bi bi-box-arrow-in-right me-1" aria-hidden="true"></i>{{.T.SignIn}}</button>
     </form>
   </div>
 </div>
-<script>
-(function () {
-  var btn = document.getElementById("pw-toggle");
-  var input = document.getElementById("password");
-  if (!btn || !input) return;
-  btn.addEventListener("click", function () {
-    var show = input.type === "password";
-    input.type = show ? "text" : "password";
-    btn.setAttribute("aria-label", show ? btn.dataset.hide : btn.dataset.show);
-    btn.querySelector("i").className = "bi " + (show ? "bi-eye-slash" : "bi-eye");
-  });
-})();
-</script>
+</main>
+<script src="{{asset "/static/app.js"}}" defer></script>
 </body>
 </html>

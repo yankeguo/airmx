@@ -138,7 +138,7 @@ body {
 }
 
 tr.rowlink { cursor: pointer; }
-tr.rowlink:focus-visible {
+tr.rowlink:has(a:focus-visible) {
   outline: 2px solid var(--bs-primary);
   outline-offset: -2px;
 }
@@ -466,34 +466,13 @@ a:focus-visible, .btn:focus-visible, .form-control:focus-visible {
 
 ::selection { background: rgba(var(--bs-primary-rgb), 0.22); }
 
-/* ---------- modal ---------- */
+/* ---------- modal (native <dialog>) ---------- */
 
-body.amx-modal-open { overflow: hidden; }
-
-.amx-modal {
-  position: fixed;
-  inset: 0;
-  z-index: 1080;
-  display: grid;
-  place-items: center;
-  padding: 1.25rem;
-}
-.amx-modal[hidden] { display: none; }
-
-.amx-modal-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.48);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-  animation: amx-fade 160ms ease;
-}
-[data-bs-theme="dark"] .amx-modal-backdrop { background: rgba(0, 0, 0, 0.62); }
-
-.amx-modal-dialog {
-  position: relative;
-  width: min(400px, 100%);
+dialog.amx-modal-dialog {
+  width: min(400px, calc(100vw - 2.5rem));
+  max-width: none;
   padding: 1.5rem 1.35rem 1.2rem;
+  margin: auto;
   text-align: center;
   background: var(--bs-body-bg);
   color: var(--bs-body-color);
@@ -502,6 +481,18 @@ body.amx-modal-open { overflow: hidden; }
   box-shadow: 0 24px 64px -20px rgba(2, 6, 23, 0.5);
   animation: amx-modal-in 160ms ease;
 }
+dialog.amx-modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.amx-modal-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: amx-fade 160ms ease;
+}
+[data-bs-theme="dark"] dialog.amx-modal-dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
 .amx-modal-mark {
   display: inline-grid;
   place-items: center;
@@ -538,6 +529,7 @@ body.amx-modal-open { overflow: hidden; }
   margin-top: 1.25rem;
 }
 .amx-modal-actions .btn { flex: 1; }
+.amx-modal-actions .btn[hidden] { display: none; }
 
 @keyframes amx-fade {
   from { opacity: 0; }
@@ -548,6 +540,6 @@ body.amx-modal-open { overflow: hidden; }
   to { opacity: 1; transform: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .amx-modal-backdrop,
-  .amx-modal-dialog { animation: none; }
+  dialog.amx-modal-dialog,
+  dialog.amx-modal-dialog::backdrop { animation: none; }
 }
